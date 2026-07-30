@@ -18,6 +18,8 @@ hex = "0.4.3"
 poseidon-rs = { git = "https://github.com/SoraSuegami/poseidon-rs.git", version = "0.0.11", branch = "master", default-features = false }
 ff = { version = "0.13.0", default-features = false }
 getrandom = { version = "0.2", features = ["custom"] }
+num-bigint = { version = "0.4", default-features = false }
+num-traits = { version = "0.2", default-features = false }
 # poseidon_types = { path = "../poseidon_types" }
 
 [dev-dependencies]

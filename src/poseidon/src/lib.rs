@@ -1,5 +1,7 @@
 use ff::PrimeField;
 use hex;
+use num_bigint::BigUint;
+use num_traits::{One, ToPrimitive, Zero};
 use poseidon_rs::*;
 
 // Charged cycle for Poseidon hash operations
@@ -32,72 +34,85 @@ pub fn public_key_hash(public_key_hex: String) -> Result<String, String> {
 }
 
 pub(crate) fn _public_key_hash(public_key_hex: String) -> Result<String, String> {
-    // Decode the hexadecimal public key string into a byte array.
-    let mut public_key_n = hex::decode(&public_key_hex[2..]).map_err(|e| e.to_string())?;
+    // Decode the big-endian RSA modulus (dns_client sends "0x" + hex of n.to_bytes_be()).
+    let modulus_be = hex::decode(&public_key_hex[2..]).map_err(|e| e.to_string())?;
+    let n = BigUint::from_bytes_be(&modulus_be);
+    if n.is_zero() {
+        return Err("public key modulus is zero".to_string());
+    }
 
-    // Reverse the byte array.
-    public_key_n.reverse();
+    // Nominal key size (1024 or 2048). RSA moduli have their top bit set, so round the true bit
+    // length up to the key size — this is the `modulusLength` the TS pipeline feeds to
+    // `bnToRedcLimbStrArray`, and it must match for the redc (and hence the hash) to agree.
+    let bits = n.bits();
+    let num_bits: u64 = if bits <= 1024 {
+        1024
+    } else if bits <= 2048 {
+        2048
+    } else {
+        return Err(format!("unsupported key size: {} bits", bits));
+    };
 
-    // Convert the byte array into a vector of field elements.
-    let inputs = _bytes_chunk_fields(&public_key_n, 121, 2);
+    // H(modulus): zkemail v2.0.0 `poseidon_large` over 18 x 120-bit limbs (1024 keys zero-padded).
+    let modulus_hash = poseidon_large(&n)?;
 
-    // Compute the Poseidon hash of the field elements.
-    let field = poseidon_fields(&inputs).map_err(|e| e.to_string())?;
+    // Barrett reduction parameter, identical to noir-bignum / bnToRedcLimbStrArray:
+    //   redc = floor(2^(2 * num_bits + 4) / n)   (overflowBits = 4)
+    let redc = (BigUint::one() << ((2 * num_bits + 4) as usize)) / &n;
+    let redc_hash = poseidon_large(&redc)?;
 
-    // Convert the hash result into a hexadecimal string.
-    let hex = format!("{:?}", field);
+    // v2.0.0 `RSAPubkey::hash()` binds BOTH modulus and redc (Veridise fix); we combine the
+    // [H(modulus), H(redc)] pair with hash_2 so the registry stays a single field, matching the
+    // circuit's `poseidon::bn254::hash_2(pubkey.hash())`.
+    let field = poseidon_fields(&[modulus_hash, redc_hash]).map_err(|e| e.to_string())?;
 
-    // Return the hash result.
-    Ok(hex)
+    // Convert the hash result into a "0x"-prefixed hexadecimal string.
+    Ok(format!("{:?}", field))
 }
-/// Converts a byte array into a vector of field elements.
-///
-/// # Arguments
-///
-/// * `bytes` - A slice of bytes to be converted.
-/// * `chunk_size` - The size of each chunk in bits.
-/// * `num_chunk_in_field` - The number of chunks in each field element.
-///
-/// # Returns
-///
-/// A vector of field elements.
-fn _bytes_chunk_fields(bytes: &[u8], chunk_size: usize, num_chunk_in_field: usize) -> Vec<Fr> {
-    let bits = bytes
-        .into_iter()
-        .flat_map(|byte| {
-            let mut bits = vec![];
-            for i in 0..8 {
-                bits.push((byte >> i) & 1);
-            }
-            bits
-        })
-        .collect::<Vec<_>>();
-    let words = bits
-        .chunks(chunk_size)
-        .map(|bits| {
-            let mut word = Fr::zero();
-            for (i, bit) in bits.iter().enumerate() {
-                if *bit == 1 {
-                    word += Fr::from_u128(1u128 << i);
-                }
-            }
-            word
-        })
-        .collect::<Vec<_>>();
-    let fields = words
-        .chunks(num_chunk_in_field)
-        .map(|words| {
-            let mut input = Fr::zero();
-            let mut coeff = Fr::one();
-            let offset = Fr::from_u128(1u128 << chunk_size);
-            for word in words.iter() {
-                input += coeff * word;
-                coeff *= offset;
-            }
-            input
-        })
-        .collect::<Vec<_>>();
-    fields
+
+/// zkemail v2.0.0 `poseidon_large`: hash a value as 18 x 120-bit little-endian limbs (zero-padded
+/// from 9 for 1024-bit inputs) -> 17 x 121-bit limbs -> fold to 9 -> Poseidon (hash_9). A faithful
+/// port of `lib/src/hash.nr`, working on limbs (not raw bytes) so redc's ~2052-bit value fits.
+fn poseidon_large(value: &BigUint) -> Result<Fr, String> {
+    // Decompose into 18 little-endian 120-bit limbs.
+    let mask120: BigUint = (BigUint::one() << 120usize) - BigUint::one();
+    let mut limbs = [0u128; 18];
+    let mut cur = value.clone();
+    for limb in limbs.iter_mut() {
+        *limb = (&cur & &mask120)
+            .to_u128()
+            .ok_or_else(|| "limb exceeds 120 bits".to_string())?;
+        cur >>= 120usize;
+    }
+    if !cur.is_zero() {
+        return Err("value exceeds 2048-bit (18 x 120) limb width".to_string());
+    }
+
+    // limbs120x18 -> limbs121x17 (each result < 2^121, so it fits in u128).
+    let mut words = [0u128; 17];
+    for j in 0..17usize {
+        let a0 = limbs[j];
+        let a1 = if j + 1 < 18 { limbs[j + 1] } else { 0 };
+        let lower = a0 >> j; // a0 / 2^j
+        let high_mask = (1u128 << (1 + j)) - 1; // 2^(1+j) - 1
+        let take = a1 & high_mask;
+        let high = take << (120 - j); // * 2^(120 - j)
+        words[j] = lower + high;
+    }
+
+    // Fold 2 words per field with base 2^121, then Poseidon over the 9 field inputs.
+    let base121 = Fr::from_u128(1u128 << 121);
+    let mut fields = Vec::with_capacity(9);
+    for pair in words.chunks(2) {
+        let mut input = Fr::zero();
+        let mut coeff = Fr::one();
+        for w in pair {
+            input += coeff * Fr::from_u128(*w);
+            coeff *= base121;
+        }
+        fields.push(input);
+    }
+    poseidon_fields(&fields).map_err(|e| e.to_string())
 }
 
 // In the following, we register a custom getrandom implementation because
@@ -120,15 +135,30 @@ mod test {
     use candid::{decode_one, encode_one, Principal};
     use pocket_ic::{PocketIc, WasmResult};
 
-    const PUBLIC_KEY: &'static str = "0x9edbd2293d6192a84a7b4c5c699d31f906e8b83b09b817dbcbf4bcda3c6ca02fd2a1d99f995b360f52801f79a2d40a9d31d535da1d957c44de389920198ab996377df7a009eee7764b238b42696168d1c7ecbc7e31d69bf3fcc337549dc4f0110e070cec0b111021f0435e51db415a2940011aee0d4db4767c32a76308aae634320642d63fe2e018e81f505e13e0765bd8f6366d0b443fa41ea8eb5c5b8aebb07db82fb5e10fe1d265bd61b22b6b13454f6e1273c43c08e0917cd795cc9d25636606145cff02c48d58d0538d96ab50620b28ad9f5aa685b528f41ef1bad24a546c8bdb1707fb6ee7a2e61bbb440cd9ab6795d4c106145000c13aeeedd678b05f";
+    // 2048-bit key + v2.0.0 hash, cross-validated against the Noir circuit and TS pipeline
+    // (`.hashgate.mts`): circuit `hash_2(pubkey.hash())` == TS `poseidon2([H(mod), H(redc)])`.
+    const PUBLIC_KEY: &'static str = "0xcc3591a7c80db8bcf15646723551df959b3653a698841a82c1eb5cee290ec4aea34f8d9a558e69f9e1ff21c860ac630947467578ec6e2714029d5758b6149264aa3838fc7688afd3580b0326d0c3dc2ea784ac25ceaea697985212119a4530ed3c72f841db0464c64e9a4b99ee0741a33eac92dad2e64ba838500c1467f37b822e15452ef375a2a1175bcea3ca5927b15109ac6f24389977ca8fe8638b4789a1147428b740abac88195a77ebd1fba2524bdeb7ad1d23678fae034032fa822c175c9520b37f9e911c2b7bdab8eabc5aba1a09c51e0ba461c60c2a850f31c49d685aef58d88f3042b2194abacb468ca3ad845438c27aa96eff9127c517551609b7";
     const PUBLIC_KEY_HASH: &'static str =
-        "0x0ea9c777dc7110e5a9e89b13f0cfc540e3845ba120b2b6dc24024d61488d4788";
+        "0x0de79de06bbe5d43d84e720c5cf4aa951fbe31d9b2b7dc59a41ebd48e79c82f8";
+
+    // 1024-bit key (copyrightdelta.com / DKIM_test.eml), same cross-validation.
+    const PUBLIC_KEY_1024: &'static str = "0xb5ca89a43ba1219e99431159ac1505cd1efac902cb40edef5c11c811888e75402f511a6b4bdb80096a07a1a14b46d16fd9658c667d1a2ecff6e7158a609be306b7c8e096c2325689c25f756e288087213106234a7e6a9f3f67bff07f1edcd26901e5d4943ade27d088bac690643e154d50bed4bd6fffcd17b0ff83a43409da07";
+    const PUBLIC_KEY_HASH_1024: &'static str =
+        "0x27b43311c4d9788ae920c1c8840e3248915c4fe4a7f1773a10d420809ea79ddd";
 
     #[test]
     fn test_poseidon_pure() {
         assert_eq!(
             _public_key_hash(PUBLIC_KEY.to_string()).unwrap(),
             PUBLIC_KEY_HASH.to_string()
+        );
+    }
+
+    #[test]
+    fn test_poseidon_1024() {
+        assert_eq!(
+            _public_key_hash(PUBLIC_KEY_1024.to_string()).unwrap(),
+            PUBLIC_KEY_HASH_1024.to_string()
         );
     }
 

@@ -155,7 +155,9 @@ fn _construct_request(prefix: &str, selector: &str, domain: &str) -> CanisterHtt
         value: "application/dns-json".to_string(),
     }];
 
-    let expected_name = format!("\"{}._domainkey.{}.\"", selector, domain);
+    // Plain name only. `_transform` normalizes both sides (strips JSON quotes, a trailing root
+    // dot, and case) before comparing, so this must NOT carry quotes or a trailing dot.
+    let expected_name = format!("{}._domainkey.{}", selector, domain);
     let transform =
         TransformContext::from_name("transform".to_string(), expected_name.as_bytes().to_vec());
     CanisterHttpRequestArgument {
@@ -166,6 +168,18 @@ fn _construct_request(prefix: &str, selector: &str, domain: &str) -> CanisterHtt
         transform: Some(transform),
         headers: request_headers,
     }
+}
+
+/// Normalize a DNS name so it compares equal across DoH providers.
+///
+/// Providers disagree on formatting: Google returns fully-qualified names WITH a trailing
+/// dot, while Cloudflare/nextdns omit it, and `serde_json` string values carry surrounding
+/// quotes. Comparing raw strings therefore fails to follow CNAME chains for any provider that
+/// doesn't match the previously hard-coded convention -- which is exactly why CNAME-served
+/// domains (e.g. proton.me, hotmail.com, Google Workspace) failed while direct-TXT gmail.com
+/// worked. Stripping quotes, a trailing root dot, and case makes the walk provider-agnostic.
+fn normalize_name(name: &str) -> String {
+    name.trim_matches('"').trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Helper function to transform the raw HTTP response.
@@ -191,14 +205,14 @@ fn _transform(raw: TransformArgs) -> Result<HttpResponse, String> {
         .to_vec();
 
     let mut current_query_name =
-        String::from_utf8(raw.context).expect("context is not a valid utf8 string");
+        normalize_name(&String::from_utf8(raw.context).expect("context is not a valid utf8 string"));
 
     let mut visited = std::collections::HashSet::new();
     while !visited.contains(&current_query_name) {
         visited.insert(current_query_name.clone());
         if let Some(answer) = answers
             .iter()
-            .find(|answer| answer["name"].to_string() == current_query_name)
+            .find(|answer| normalize_name(answer["name"].as_str().unwrap_or_default()) == current_query_name)
         {
             match answer["type"].to_string().as_str() {
                 "16" => {
@@ -214,8 +228,8 @@ fn _transform(raw: TransformArgs) -> Result<HttpResponse, String> {
                     }
                 }
                 "5" => {
-                    // CNAME record
-                    current_query_name = answer["data"].to_string();
+                    // CNAME record: follow to the (normalized) target name.
+                    current_query_name = normalize_name(answer["data"].as_str().unwrap_or_default());
                 }
                 _ => {
                     return Err("Unsupported DNS record type".to_string());
@@ -285,11 +299,41 @@ ic_cdk::export_candid!();
 
 #[cfg(test)]
 mod test {
-    use candid::{decode_one, Encode, Principal};
+    use candid::{decode_one, Encode, Nat, Principal};
     use pocket_ic::{
         common::rest::{CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
         PocketIc, PocketIcBuilder, WasmResult,
     };
+
+    // Regression test for the CNAME name-matching fix. Providers that OMIT trailing dots
+    // (Cloudflare/nextdns) must still resolve a CNAME chain; before name normalization this
+    // returned Err -> a synthetic status 500, which is why proton.me / hotmail.com failed while
+    // direct-TXT gmail.com worked. Note the CNAME target `data` has a trailing dot but the
+    // target record's `name` does not -- the exact real-world mismatch.
+    #[test]
+    fn test_transform_cname_without_trailing_dots() {
+        let body = r#"{
+            "Status": 0,
+            "Answer": [
+                { "name": "selector1._domainkey.hotmail.com", "type": 5, "TTL": 300,
+                  "data": "sel._domainkey.example.net." },
+                { "name": "sel._domainkey.example.net", "type": 16, "TTL": 300,
+                  "data": "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAntvSKT1hkqhKe0xcaZ0x+QbouDsJuBfby/S82jxsoC/SodmfmVs2D1KAH3mi1AqdMdU12h2VfETeOJkgGYq5ljd996AJ7ud2SyOLQmlhaNHH7Lx+Mdab8/zDN1SdxPARDgcM7AsRECHwQ15R20FaKUABGu4NTbR2fDKnYwiq5jQyBkLWP+LgGOgfUF4T4HZb2PY2bQtEP6QeqOtcW4rrsH24L7XhD+HSZb1hsitrE0VPbhJzxDwI4JF815XMnSVjZgYUXP8CxI1Y0FONlqtQYgsorZ9apoW1KPQe8brSSlRsi9sXB/tu56LmG7tEDNmrZ5XUwQYUUADBOu7t1niwXwIDAQAB" }
+            ]
+        }"#;
+        let args = super::TransformArgs {
+            context: b"selector1._domainkey.hotmail.com".to_vec(),
+            response: super::HttpResponse {
+                status: Nat::from(200u64),
+                headers: vec![],
+                body: body.as_bytes().to_vec(),
+                ..Default::default()
+            },
+        };
+        let out = super::_transform(args).expect("CNAME chain without trailing dots must resolve");
+        assert_eq!(out.status, Nat::from(200u64));
+        assert!(!out.body.is_empty(), "expected extracted pubkey bytes");
+    }
 
     #[test]
     fn test_dns_client_gmail_two_responses() {
