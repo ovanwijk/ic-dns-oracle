@@ -16,7 +16,9 @@ type SignedRevocation = record {
   selector : text;
   public_key_hash : text;
 };
-service : (opt Environment, text, text) -> {
+// init: (environment, poseidon canister id, dns client canister id,
+//        optional operator signer private key (hex) — signs instead of threshold ECDSA)
+service : (opt Environment, text, text, opt text) -> {
   get_dns_client_canister_id : () -> (text) query;
   get_poseidon_canister_id : () -> (text) query;
   get_signer_ethereum_address : () -> (text) query;

@@ -1230,11 +1230,13 @@ dependencies = [
  "ic-cdk 0.16.0",
  "ic-evm-sign",
  "ic-stable-structures",
+ "k256",
  "libsecp256k1",
  "pocket-ic",
  "poseidon",
  "rsa",
  "serde",
+ "sha3 0.10.8",
 ]
 
 [[package]]

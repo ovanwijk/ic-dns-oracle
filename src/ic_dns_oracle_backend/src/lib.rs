@@ -5,6 +5,8 @@ use ic_evm_sign;
 use ic_evm_sign::state::Environment;
 use ic_stable_structures::memory_manager::{MemoryId, MemoryManager, VirtualMemory};
 use ic_stable_structures::{DefaultMemoryImpl, StableBTreeMap, StableLog};
+use k256::ecdsa::SigningKey;
+use sha3::{Digest, Keccak256};
 use rsa::{pkcs1::DecodeRsaPrivateKey, traits::PublicKeyParts, BigUint, RsaPrivateKey};
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -20,6 +22,12 @@ pub const DNS_CLIENT_CHARGED_CYCLE: u128 = 3_494_052_853;
 
 // Charged cycle for Poseidon hash operations
 pub const POSEIDON_CHARGED_CYCLE: u128 = 82_729_436;
+
+// CONFIG slots: 0 = signer eth address, 1 = poseidon canister id, 2 = dns client canister id,
+// 3 = operator-supplied signer private key (hex, no 0x). Slot 3 is never returned by any method
+// and never written to the log.
+const SIGNER_ADDRESS_SLOT: u8 = 0;
+const SIGNER_KEY_SLOT: u8 = 3;
 
 /// Structure representing a signature for a new DKIM public key.
 ///
@@ -84,13 +92,23 @@ thread_local! {
 /// * `evn_opt` - The environment option of the evm signer.
 /// * `poseidon_canister_id` - The canister id of the poseidon canister.
 /// * `dns_client_canister_id` - The canister id of the dns client canister.
+/// * `signer_private_key` - Optional 32-byte secp256k1 private key (hex, with or without 0x).
+///   When set, the canister signs with this key instead of the subnet's threshold-ECDSA key,
+///   so the signer is controlled by whoever holds the key rather than derived from the replica
+///   (a local replica's threshold key comes from a fixed seed and is reproducible by anyone).
 #[ic_cdk::init]
 pub fn init(
     evn_opt: Option<Environment>,
     poseidon_canister_id: String,
     dns_client_canister_id: String,
+    signer_private_key: Option<String>,
 ) {
-    _init(evn_opt, poseidon_canister_id, dns_client_canister_id);
+    _init(
+        evn_opt,
+        poseidon_canister_id,
+        dns_client_canister_id,
+        signer_private_key,
+    );
 }
 
 /// The post-upgrade function for the canister.
@@ -99,16 +117,25 @@ pub fn init(
 /// * `evn_opt` - The environment option of the evm signer.
 /// * `poseidon_canister_id` - The canister id of the poseidon canister.
 /// * `dns_client_canister_id` - The canister id of the dns client canister.
+/// * `signer_private_key` - See [`init`]. When omitted, a key stored by an earlier install is kept.
 #[ic_cdk::post_upgrade]
 pub fn post_upgrade_function(
     evn_opt: Option<Environment>,
     poseidon_canister_id: String,
     dns_client_canister_id: String,
+    signer_private_key: Option<String>,
 ) {
-    _init(evn_opt, poseidon_canister_id, dns_client_canister_id);
+    // Forget the cached address first; `_init` sets it again when a signer key is configured,
+    // otherwise `init_signer_ethereum_address` derives it from the threshold key on demand.
     CONFIG.with(|config| {
-        config.borrow_mut().remove(&0);
+        config.borrow_mut().remove(&SIGNER_ADDRESS_SLOT);
     });
+    _init(
+        evn_opt,
+        poseidon_canister_id,
+        dns_client_canister_id,
+        signer_private_key,
+    );
 }
 
 /// Returns the signer's ethereum address used for signing.
@@ -327,6 +354,7 @@ fn _init(
     evn_opt: Option<Environment>,
     poseidon_canister_id: String,
     dns_client_canister_id: String,
+    signer_private_key: Option<String>,
 ) {
     ic_evm_sign::init(evn_opt.clone());
     CONFIG.with(|config| {
@@ -335,6 +363,79 @@ fn _init(
             .borrow_mut()
             .insert(2, dns_client_canister_id.clone());
     });
+    if let Some(raw) = signer_private_key {
+        // Trap on a malformed key: installing with a broken signer must fail loudly.
+        let key = parse_signer_key(&raw).unwrap_or_else(|e| ic_cdk::trap(&e));
+        CONFIG.with(|config| {
+            config
+                .borrow_mut()
+                .insert(SIGNER_KEY_SLOT, hex::encode(key.to_bytes()));
+        });
+    }
+    if let Some(key) = configured_signer_key() {
+        let address = eth_address_of(&key);
+        CONFIG.with(|config| {
+            config.borrow_mut().insert(SIGNER_ADDRESS_SLOT, address.clone());
+        });
+        write_log(
+            "_init",
+            &format!("[operator signer key configured] address {}", address),
+        );
+    }
+}
+
+/// Parse a 32-byte secp256k1 private key given as hex (optionally 0x-prefixed).
+fn parse_signer_key(raw: &str) -> Result<SigningKey, String> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    let bytes = hex::decode(hex_part).map_err(|_| "signer_private_key is not valid hex".to_string())?;
+    if bytes.len() != 32 {
+        return Err("signer_private_key must be 32 bytes".to_string());
+    }
+    SigningKey::from_slice(&bytes).map_err(|_| "signer_private_key is not a valid secp256k1 key".to_string())
+}
+
+/// The operator-supplied signer key, if one was configured at install/upgrade.
+fn configured_signer_key() -> Option<SigningKey> {
+    CONFIG
+        .with(|config| config.borrow().get(&SIGNER_KEY_SLOT))
+        .and_then(|stored| parse_signer_key(&stored).ok())
+}
+
+/// Lower-case 0x-prefixed Ethereum address of a secp256k1 key.
+fn eth_address_of(key: &SigningKey) -> String {
+    let point = key.verifying_key().to_encoded_point(false);
+    let hash = Keccak256::digest(&point.as_bytes()[1..]);
+    format!("0x{}", hex::encode(&hash[12..]))
+}
+
+/// keccak256("\x19Ethereum Signed Message:\n" + len + msg) — what `ecrecover` checks on-chain.
+fn eth_signed_message_hash(msg: &[u8]) -> [u8; 32] {
+    let mut hasher = Keccak256::new();
+    hasher.update(b"\x19Ethereum Signed Message:\n");
+    hasher.update(msg.len().to_string().as_bytes());
+    hasher.update(msg);
+    hasher.finalize().into()
+}
+
+/// Sign `msg` as an Ethereum personal message with `key`: 0x + r || s || v (v = 27/28, low-s),
+/// the same format `ic_evm_sign::sign_msg` returns.
+fn sign_with_key(key: &SigningKey, msg: &[u8]) -> Result<String, String> {
+    let digest = eth_signed_message_hash(msg);
+    let (signature, recovery_id) = key
+        .sign_prehash_recoverable(&digest)
+        .map_err(|e| format!("local signing failed: {}", e))?;
+    let mut out = signature.to_bytes().to_vec();
+    out.push(27 + recovery_id.to_byte());
+    Ok(format!("0x{}", hex::encode(out)))
+}
+
+/// Sign with the operator-supplied key when configured, otherwise with threshold ECDSA.
+async fn sign_message(message: &str) -> Result<String, String> {
+    match configured_signer_key() {
+        Some(key) => sign_with_key(&key, message.as_bytes()),
+        None => ic_evm_sign::sign_msg(message.as_bytes().to_vec(), Principal::anonymous()).await,
+    }
 }
 
 async fn _sign_dkim_public_key(
@@ -426,8 +527,7 @@ async fn _sign_dkim_public_key(
     );
     write_log("_sign_dkim_public_key", "[before ic_evm_signing]");
     // Sign the message.
-    let signature =
-        ic_evm_sign::sign_msg(message.as_bytes().to_vec(), Principal::anonymous()).await?;
+    let signature = sign_message(&message).await?;
     write_log("_sign_dkim_public_key", "[after ic_evm_signing]");
     write_log(
         "_sign_dkim_public_key",
@@ -641,8 +741,7 @@ async fn _revoke_dkim_public_key(
     );
     write_log("_revoke_dkim_public_key", "[before ic_evm_signing]");
     // Sign the message.
-    let signature =
-        ic_evm_sign::sign_msg(message.as_bytes().to_vec(), Principal::anonymous()).await?;
+    let signature = sign_message(&message).await?;
     write_log("_revoke_dkim_public_key", "[after ic_evm_signing]");
     write_log(
         "_revoke_dkim_public_key",
@@ -1306,6 +1405,62 @@ mod test {
             }
             WasmResult::Reject(msg) => panic!("Unexpected reject {}", msg),
         };
+    }
+
+    // Well-known test vector (web3.js docs): this key controls this address.
+    const TEST_SIGNER_KEY: &str =
+        "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+    const TEST_SIGNER_ADDRESS: &str = "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23";
+
+    #[test]
+    fn test_operator_key_address() {
+        let key = parse_signer_key(TEST_SIGNER_KEY).unwrap();
+        assert_eq!(eth_address_of(&key), TEST_SIGNER_ADDRESS);
+        // Accepts the key without 0x and with surrounding whitespace, too.
+        let bare = parse_signer_key(&format!(" {} ", &TEST_SIGNER_KEY[2..])).unwrap();
+        assert_eq!(eth_address_of(&bare), TEST_SIGNER_ADDRESS);
+    }
+
+    #[test]
+    fn test_operator_key_rejects_malformed_input() {
+        assert!(parse_signer_key("0x1234").is_err());
+        assert!(parse_signer_key("not hex").is_err());
+        assert!(parse_signer_key(&format!("0x{}", "00".repeat(32))).is_err()); // zero scalar
+    }
+
+    #[test]
+    fn test_operator_key_signature_recovers_to_signer() {
+        let key = parse_signer_key(TEST_SIGNER_KEY).unwrap();
+        let message = format!("SET:domain=gmail.com;public_key_hash={};", PUBLIC_KEY_HASH);
+        let sig_hex = sign_with_key(&key, message.as_bytes()).unwrap();
+
+        // Same format ic_evm_sign::sign_msg returns: 0x + 65 bytes, v in {27, 28}.
+        assert!(sig_hex.starts_with("0x"));
+        let signature = hex::decode(&sig_hex[2..]).unwrap();
+        assert_eq!(signature.len(), 65);
+        assert!(signature[64] == 27 || signature[64] == 28);
+
+        // Low-s, as the registry's _recover requires (rejects s > n/2).
+        let half_n =
+            hex::decode("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0").unwrap();
+        assert!(signature[32..64] <= half_n[..]);
+
+        // Recovers to the signer via the same path the threshold-key tests use.
+        let signature_bytes: [u8; 64] = signature[0..64].try_into().unwrap();
+        let parsed = libsecp256k1::Signature::parse_standard(&signature_bytes).unwrap();
+        let recovery_id = libsecp256k1::RecoveryId::parse(signature[64] - 27).unwrap();
+        let message_hash = msg_to_hash(message.as_bytes());
+        assert_eq!(eth_signed_message_hash(message.as_bytes()), message_hash);
+        let public_key = libsecp256k1::recover(
+            &libsecp256k1::Message::parse(&message_hash),
+            &parsed,
+            &recovery_id,
+        )
+        .unwrap();
+        let recovered =
+            ic_evm_sign::get_address_from_public_key(public_key.serialize_compressed().to_vec())
+                .unwrap();
+        assert_eq!(recovered.to_lowercase(), TEST_SIGNER_ADDRESS);
     }
 
     fn private_key_der_to_public_key_hex(private_key: &[u8]) -> String {
