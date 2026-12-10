@@ -1,13 +1,13 @@
-use ff::PrimeField;
-use hex;
+use ark_bls12_381::Fr;
+use ark_ff::{BigInteger, PrimeField, Zero};
 use num_bigint::BigUint;
-use num_traits::{One, ToPrimitive, Zero};
-use poseidon_rs::*;
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 // Charged cycle for Poseidon hash operations
 pub const CHARGED_CYCLE: u128 = 82_729_436;
 
-/// Computes the hash of the given public key.
+/// Computes the DKIM key hash of the given RSA public key (modulus).
 ///
 /// # Arguments
 ///
@@ -33,86 +33,159 @@ pub fn public_key_hash(public_key_hex: String) -> Result<String, String> {
     _public_key_hash(public_key_hex)
 }
 
+/// Limb layout of the key hash: the modulus as 17 x 121-bit little-endian limbs (1024-bit keys
+/// zero padded, so a key hashes the same in the RSA-1024 and RSA-2048 circuits).
+const LIMB_BITS: usize = 121;
+const LIMBS: usize = 17;
+
+/// The DKIM key hash committed by the Circom/Groth16 (BLS12-381) email circuits:
+///
+///   merged[i] = limb[2i] + limb[2i+1] * 2^121   (i = 0..8, limb[17] = 0)
+///   key_hash  = p2_sponge(DKIM_KEY_HASH, merged)
+///
+/// Reference: nihilium-zk-email zk/prover `statement::key_hash` (and the circuit
+/// zk/circuits/lib/key_hash.circom); the golden vectors in the tests below are shared with it.
 pub(crate) fn _public_key_hash(public_key_hex: String) -> Result<String, String> {
     // Decode the big-endian RSA modulus (dns_client sends "0x" + hex of n.to_bytes_be()).
-    let modulus_be = hex::decode(&public_key_hex[2..]).map_err(|e| e.to_string())?;
+    let hex_str = public_key_hex
+        .strip_prefix("0x")
+        .ok_or_else(|| "public key must be 0x-prefixed hex".to_string())?;
+    let modulus_be = hex::decode(hex_str).map_err(|e| e.to_string())?;
     let n = BigUint::from_bytes_be(&modulus_be);
     if n.is_zero() {
         return Err("public key modulus is zero".to_string());
     }
+    if n.bits() > 2048 {
+        return Err(format!("unsupported key size: {} bits", n.bits()));
+    }
 
-    // Nominal key size (1024 or 2048). RSA moduli have their top bit set, so round the true bit
-    // length up to the key size — this is the `modulusLength` the TS pipeline feeds to
-    // `bnToRedcLimbStrArray`, and it must match for the redc (and hence the hash) to agree.
-    let bits = n.bits();
-    let num_bits: u64 = if bits <= 1024 {
-        1024
-    } else if bits <= 2048 {
-        2048
-    } else {
-        return Err(format!("unsupported key size: {} bits", bits));
-    };
-
-    // H(modulus): zkemail v2.0.0 `poseidon_large` over 18 x 120-bit limbs (1024 keys zero-padded).
-    let modulus_hash = poseidon_large(&n)?;
-
-    // Barrett reduction parameter, identical to noir-bignum / bnToRedcLimbStrArray:
-    //   redc = floor(2^(2 * num_bits + 4) / n)   (overflowBits = 4)
-    let redc = (BigUint::one() << ((2 * num_bits + 4) as usize)) / &n;
-    let redc_hash = poseidon_large(&redc)?;
-
-    // v2.0.0 `RSAPubkey::hash()` binds BOTH modulus and redc (Veridise fix); we combine the
-    // [H(modulus), H(redc)] pair with hash_2 so the registry stays a single field, matching the
-    // circuit's `poseidon::bn254::hash_2(pubkey.hash())`.
-    let field = poseidon_fields(&[modulus_hash, redc_hash]).map_err(|e| e.to_string())?;
-
-    // Convert the hash result into a "0x"-prefixed hexadecimal string.
-    Ok(format!("{:?}", field))
+    let mask = (BigUint::from(1u8) << LIMB_BITS) - 1u8;
+    let limbs: Vec<BigUint> = (0..LIMBS).map(|i| (&n >> (i * LIMB_BITS)) & &mask).collect();
+    let merged: Vec<Fr> = (0..9)
+        .map(|i| {
+            let lo = &limbs[2 * i];
+            let hi = limbs.get(2 * i + 1).cloned().unwrap_or_default();
+            // < 2^242, so canonical in Fr.
+            Fr::from(lo + (hi << LIMB_BITS))
+        })
+        .collect();
+    let h = poseidon2::hash(poseidon2::domain::DKIM_KEY_HASH, &merged);
+    Ok(format!("0x{}", hex::encode(h.into_bigint().to_bytes_be())))
 }
 
-/// zkemail v2.0.0 `poseidon_large`: hash a value as 18 x 120-bit little-endian limbs (zero-padded
-/// from 9 for 1024-bit inputs) -> 17 x 121-bit limbs -> fold to 9 -> Poseidon (hash_9). A faithful
-/// port of `lib/src/hash.nr`, working on limbs (not raw bytes) so redc's ~2052-bit value fits.
-fn poseidon_large(value: &BigUint) -> Result<Fr, String> {
-    // Decompose into 18 little-endian 120-bit limbs.
-    let mask120: BigUint = (BigUint::one() << 120usize) - BigUint::one();
-    let mut limbs = [0u128; 18];
-    let mut cur = value.clone();
-    for limb in limbs.iter_mut() {
-        *limb = (&cur & &mask120)
-            .to_u128()
-            .ok_or_else(|| "limb exceeds 120 bits".to_string())?;
-        cur >>= 120usize;
-    }
-    if !cur.is_zero() {
-        return Err("value exceeds 2048-bit (18 x 120) limb width".to_string());
+/// Poseidon2 over BLS12-381 Fr, Nihilium suite `NIH-BLS12381-BANDERSNATCH-P2T3-v1` (id 1).
+///
+/// - Permutation: HorizenLabs reference instance, t = 3, d = 5, R_F = 8, R_P = 56. Constants are
+///   read from the vendored upstream file (params/horizenlabs-055bde3f, pinned by sha256).
+/// - Sponge `p2-sponge-v1`: state [0, 0, SUITE_ID*2^128 + domain*2^64 + n], absorb two inputs per
+///   permutation by addition into s0/s1, output s0.
+///
+/// Mirrors nihilium-core `crypto-rs/src/poseidon2.rs` and nihilium-zk-email `zk/prover/src/poseidon2.rs`.
+pub mod poseidon2 {
+    use super::*;
+
+    pub const SUITE_ID: u64 = 1;
+    pub const T: usize = 3;
+    pub const ROUNDS_F: usize = 8;
+    pub const ROUNDS_P: usize = 56;
+
+    /// Sponge domains of the email circuits (they continue nihilium-core params/domains.toml).
+    pub mod domain {
+        pub const DKIM_KEY_HASH: u64 = 12;
+        pub const EMAIL_ADDRESS_HASH: u64 = 13;
     }
 
-    // limbs120x18 -> limbs121x17 (each result < 2^121, so it fits in u128).
-    let mut words = [0u128; 17];
-    for j in 0..17usize {
-        let a0 = limbs[j];
-        let a1 = if j + 1 < 18 { limbs[j + 1] } else { 0 };
-        let lower = a0 >> j; // a0 / 2^j
-        let high_mask = (1u128 << (1 + j)) - 1; // 2^(1+j) - 1
-        let take = a1 & high_mask;
-        let high = take << (120 - j); // * 2^(120 - j)
-        words[j] = lower + high;
+    const INSTANCE_FILE: &str = include_str!("../params/horizenlabs-055bde3f/poseidon2_instance_bls12.rs");
+    const INSTANCE_SHA256: &str = "648d7fbc7be21aac9fae3e30e79f547081daefbe1cd93930713ee31ea90adfcb";
+
+    struct Params {
+        rc: Vec<[Fr; T]>,
+        diag_m_1: [Fr; T],
     }
 
-    // Fold 2 words per field with base 2^121, then Poseidon over the 9 field inputs.
-    let base121 = Fr::from_u128(1u128 << 121);
-    let mut fields = Vec::with_capacity(9);
-    for pair in words.chunks(2) {
-        let mut input = Fr::zero();
-        let mut coeff = Fr::one();
-        for w in pair {
-            input += coeff * Fr::from_u128(*w);
-            coeff *= base121;
+    fn hex_block(name: &str) -> Vec<Fr> {
+        let start = INSTANCE_FILE
+            .find(&format!("pub static ref {name}:"))
+            .expect("constant block missing from the Poseidon2 instance file");
+        let body = &INSTANCE_FILE[start..];
+        let body = &body[..body.find("];").expect("unterminated constant block")];
+        body.split("from_hex(\"0x")
+            .skip(1)
+            .map(|s| {
+                let bytes = hex::decode(&s[..s.find('"').expect("unterminated hex")]).expect("bad hex");
+                let x = Fr::from_be_bytes_mod_order(&bytes);
+                assert_eq!(x.into_bigint().to_bytes_be(), bytes, "non-canonical constant");
+                x
+            })
+            .collect()
+    }
+
+    fn params() -> &'static Params {
+        static P: OnceLock<Params> = OnceLock::new();
+        P.get_or_init(|| {
+            let digest = hex::encode(Sha256::digest(INSTANCE_FILE.as_bytes()));
+            assert_eq!(digest, INSTANCE_SHA256, "Poseidon2 instance file does not match its pinned sha256");
+            let flat = hex_block("RC3");
+            assert_eq!(flat.len(), (ROUNDS_F + ROUNDS_P) * T);
+            let d = hex_block("MAT_DIAG3_M_1");
+            assert_eq!(d.len(), T);
+            Params {
+                rc: flat.chunks(T).map(|c| [c[0], c[1], c[2]]).collect(),
+                diag_m_1: [d[0], d[1], d[2]],
+            }
+        })
+    }
+
+    fn sbox(x: Fr) -> Fr {
+        let x2 = x * x;
+        x2 * x2 * x
+    }
+
+    fn external(s: &mut [Fr; T]) {
+        let sum = s[0] + s[1] + s[2];
+        for x in s.iter_mut() {
+            *x += sum;
         }
-        fields.push(input);
     }
-    poseidon_fields(&fields).map_err(|e| e.to_string())
+
+    pub fn permute(s: &mut [Fr; T]) {
+        let p = params();
+        let half = ROUNDS_F / 2;
+        external(s);
+        for (r, row) in p.rc.iter().enumerate() {
+            if r < half || r >= half + ROUNDS_P {
+                for (x, c) in s.iter_mut().zip(row) {
+                    *x = sbox(*x + c);
+                }
+                external(s);
+            } else {
+                s[0] = sbox(s[0] + row[0]);
+                let sum = s[0] + s[1] + s[2];
+                for (x, d) in s.iter_mut().zip(&p.diag_m_1) {
+                    *x = *x * d + sum;
+                }
+            }
+        }
+    }
+
+    pub fn sponge_iv(domain: u64, n: usize) -> Fr {
+        let two64 = Fr::from(u64::MAX) + Fr::from(1u64);
+        Fr::from(SUITE_ID) * two64 * two64 + Fr::from(domain) * two64 + Fr::from(n as u64)
+    }
+
+    /// `p2-sponge-v1` over non-empty `inputs`.
+    pub fn hash(domain: u64, inputs: &[Fr]) -> Fr {
+        assert!(!inputs.is_empty());
+        let mut s = [Fr::zero(), Fr::zero(), sponge_iv(domain, inputs.len())];
+        for block in inputs.chunks(2) {
+            s[0] += block[0];
+            if let Some(x1) = block.get(1) {
+                s[1] += x1;
+            }
+            permute(&mut s);
+        }
+        s[0]
+    }
 }
 
 // In the following, we register a custom getrandom implementation because
@@ -135,16 +208,63 @@ mod test {
     use candid::{decode_one, encode_one, Principal};
     use pocket_ic::{PocketIc, WasmResult};
 
-    // 2048-bit key + v2.0.0 hash, cross-validated against the Noir circuit and TS pipeline
-    // (`.hashgate.mts`): circuit `hash_2(pubkey.hash())` == TS `poseidon2([H(mod), H(redc)])`.
+    // Golden key hashes shared with nihilium-zk-email (zk/prover statement::tests::key_hash_golden_vectors)
+    // and its docker/oracle/entrypoint.sh self-test. 2048-bit Gmail key:
     const PUBLIC_KEY: &'static str = "0xcc3591a7c80db8bcf15646723551df959b3653a698841a82c1eb5cee290ec4aea34f8d9a558e69f9e1ff21c860ac630947467578ec6e2714029d5758b6149264aa3838fc7688afd3580b0326d0c3dc2ea784ac25ceaea697985212119a4530ed3c72f841db0464c64e9a4b99ee0741a33eac92dad2e64ba838500c1467f37b822e15452ef375a2a1175bcea3ca5927b15109ac6f24389977ca8fe8638b4789a1147428b740abac88195a77ebd1fba2524bdeb7ad1d23678fae034032fa822c175c9520b37f9e911c2b7bdab8eabc5aba1a09c51e0ba461c60c2a850f31c49d685aef58d88f3042b2194abacb468ca3ad845438c27aa96eff9127c517551609b7";
     const PUBLIC_KEY_HASH: &'static str =
-        "0x0de79de06bbe5d43d84e720c5cf4aa951fbe31d9b2b7dc59a41ebd48e79c82f8";
+        "0x5b2178024666ed96a733284c7412a48ceae681e5184023e3b97c8682cb2561c8";
 
-    // 1024-bit key (copyrightdelta.com / DKIM_test.eml), same cross-validation.
+    // 1024-bit key (copyrightdelta.com / DKIM_test.eml).
     const PUBLIC_KEY_1024: &'static str = "0xb5ca89a43ba1219e99431159ac1505cd1efac902cb40edef5c11c811888e75402f511a6b4bdb80096a07a1a14b46d16fd9658c667d1a2ecff6e7158a609be306b7c8e096c2325689c25f756e288087213106234a7e6a9f3f67bff07f1edcd26901e5d4943ade27d088bac690643e154d50bed4bd6fffcd17b0ff83a43409da07";
     const PUBLIC_KEY_HASH_1024: &'static str =
-        "0x27b43311c4d9788ae920c1c8840e3248915c4fe4a7f1773a10d420809ea79ddd";
+        "0x0e53ca448af47c194f65050cc2dcc2adbd2b4a0b42123faa712ef14ee9f34394";
+
+    fn fr(s: &str) -> Fr {
+        let n = match s.strip_prefix("0x") {
+            Some(h) => BigUint::parse_bytes(h.as_bytes(), 16).unwrap(),
+            None => BigUint::parse_bytes(s.as_bytes(), 10).unwrap(),
+        };
+        Fr::from(n)
+    }
+
+    fn json(rel: &str) -> serde_json::Value {
+        let path = format!("{}/params/{rel}", env!("CARGO_MANIFEST_DIR"));
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn horizenlabs_kat_t3() {
+        let kat = json("horizenlabs-055bde3f/kat.json");
+        let mut s = [Fr::from(0u64), Fr::from(1u64), Fr::from(2u64)];
+        poseidon2::permute(&mut s);
+        let want: Vec<Fr> = kat["t3"].as_array().unwrap().iter().map(|v| fr(v.as_str().unwrap())).collect();
+        assert_eq!(s.to_vec(), want);
+    }
+
+    #[test]
+    fn matches_nihilium_core_vectors() {
+        let v = json("nihilium-core-vectors.json");
+        for case in v["permutation_t3"].as_array().unwrap() {
+            let i: Vec<Fr> = case["input"].as_array().unwrap().iter().map(|x| fr(x.as_str().unwrap())).collect();
+            let mut s = [i[0], i[1], i[2]];
+            poseidon2::permute(&mut s);
+            let o: Vec<Fr> = case["output"].as_array().unwrap().iter().map(|x| fr(x.as_str().unwrap())).collect();
+            assert_eq!(s.to_vec(), o);
+        }
+        for case in v["sponge"].as_array().unwrap() {
+            let i: Vec<Fr> = case["inputs"].as_array().unwrap().iter().map(|x| fr(x.as_str().unwrap())).collect();
+            let got = poseidon2::hash(case["domain"].as_u64().unwrap(), &i);
+            assert_eq!(got, fr(case["output"].as_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn rejects_bad_keys() {
+        assert!(_public_key_hash("0x00".to_string()).is_err());
+        assert!(_public_key_hash("abcd".to_string()).is_err());
+        let too_big = format!("0x01{}", "00".repeat(256));
+        assert!(_public_key_hash(too_big).is_err());
+    }
 
     #[test]
     fn test_poseidon_pure() {
